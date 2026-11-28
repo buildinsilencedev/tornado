@@ -745,17 +745,21 @@ class WebSocketNativeCoroutineTest(WebSocketBaseTestCase):
 class SlowCallbackHandler(TestWebSocketHandler):
     """Blocks in ``open()`` or ``on_message()`` until the test releases it."""
 
-    def initialize(self, test, slow_open, **kwargs):  # type: ignore[override]
+    def initialize(  # type: ignore[override]
+        self, test, slow_open, close_on_message=False, **kwargs
+    ):
         super().initialize(**kwargs)
         self.test = test
         self.slow_open = slow_open
+        self.close_on_message = close_on_message
 
     async def _slow(self):
         self.test.started.set()
         await self.test.release.wait()
         # The handler can still be used (although the connection may be
         # closed) until the coroutine returns.
-        self.set_nodelay(True)
+        if not self.close_on_message:
+            self.set_nodelay(True)
         self.render_string("message.html", message="x")
         self.test.finished.set()
 
@@ -765,6 +769,8 @@ class SlowCallbackHandler(TestWebSocketHandler):
 
     async def on_message(self, message):
         self.test.messages.append(message)
+        if self.close_on_message:
+            self.close(1000)
         await self._slow()
 
     def on_close(self):
@@ -788,6 +794,11 @@ class CloseDuringCallbackTest(WebSocketBaseTestCase):
             [
                 ("/slow_open", SlowCallbackHandler, dict(kwargs, slow_open=True)),
                 ("/slow_message", SlowCallbackHandler, dict(kwargs, slow_open=False)),
+                (
+                    "/server_close",
+                    SlowCallbackHandler,
+                    dict(kwargs, slow_open=False, close_on_message=True),
+                ),
             ],
             template_loader=DictLoader({"message.html": "{{ message }}"}),
         )
@@ -872,6 +883,13 @@ class CloseDuringCallbackTest(WebSocketBaseTestCase):
         ws.protocol.stream.close()
         code, reason = yield self.check_closed_while_running()
         self.assertEqual((code, reason), (None, None))
+
+    @gen_test
+    def test_callback_can_render_after_server_close(self):
+        ws = yield self.ws_connect("/server_close")
+        yield ws.write_message("hello")
+        self.assertIsNone((yield ws.read_message()))
+        yield self.check_closed_while_running()
 
     @gen_test
     def test_messages_wait_for_callback(self):

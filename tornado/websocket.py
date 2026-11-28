@@ -231,6 +231,7 @@ class WebSocketHandler(tornado.web.RequestHandler):
     ) -> None:
         super().__init__(application, request, **kwargs)
         self.ws_connection: WebSocketProtocol | None = None
+        self._closing_ws_connection: WebSocketProtocol | None = None
         self.close_code: int | None = None
         self.close_reason: str | None = None
         self._on_close_called = False
@@ -278,7 +279,10 @@ class WebSocketHandler(tornado.web.RequestHandler):
 
         self.ws_connection = self.get_websocket_protocol()
         if self.ws_connection:
-            await self.ws_connection.accept_connection(self)
+            try:
+                await self.ws_connection.accept_connection(self)
+            finally:
+                self._closing_ws_connection = None
         else:
             self.set_status(426, "Upgrade Required")
             self.set_header("Sec-WebSocket-Version", "13")
@@ -526,6 +530,9 @@ class WebSocketHandler(tornado.web.RequestHandler):
            Added the ``code`` and ``reason`` arguments.
         """
         if self.ws_connection:
+            # Keep the protocol available to close notification so it can
+            # defer cleanup if a handler callback is still running.
+            self._closing_ws_connection = self.ws_connection
             self.ws_connection.close(code, reason)
             self.ws_connection = None
 
@@ -611,24 +618,24 @@ class WebSocketHandler(tornado.web.RequestHandler):
         self.ws_connection.set_nodelay(value)
 
     def on_connection_close(self) -> None:
-        pending = None
+        connection = self.ws_connection or self._closing_ws_connection
+        self._closing_ws_connection = None
         if self.ws_connection:
             self.ws_connection.on_connection_close()
-            pending = self.ws_connection._pending_callback
-            if pending is not None and pending.done():
-                pending = None
-            if pending is None:
-                self.ws_connection = None
+        pending = connection._pending_callback if connection is not None else None
+        if pending is None or pending.done():
+            pending = None
+            self.ws_connection = None
         if not self._on_close_called:
             self._on_close_called = True
-            self.on_close()
-            if pending is None:
-                self._break_cycles()
-            else:
+            if pending is not None:
                 # open() or on_message() is still running. Keep the handler
                 # usable (as it was before on_close() could be called this
                 # early) until it returns.
                 pending.add_done_callback(lambda f: self._release_connection())
+            self.on_close()
+            if pending is None:
+                self._break_cycles()
 
     def _release_connection(self) -> None:
         self.ws_connection = None
@@ -1045,9 +1052,7 @@ class WebSocketProtocol13(WebSocketProtocol):
             # Start reading while open() runs so that we notice if the
             # client goes away. Messages are not delivered until open()
             # has finished (see _receive_frame).
-            self._pending_callback = asyncio.ensure_future(
-                self._finish_open(open_result)
-            )
+            self._pending_callback = gen.convert_yielded(self._finish_open(open_result))
 
         await self._receive_frame_loop()
 
